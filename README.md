@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/g3org3yo/webapp-button?label=download)](https://github.com/g3org3yo/webapp-button/releases/latest)
 
-One-click access to the **Hermes Webapp** (or standalone Dashboard) from the Hermes Desktop app — opens a freshly signed-in browser tab directly in the workspace menu.
+One-click access to the **Hermes Webapp** (or standalone Dashboard) from the Hermes Desktop app — resolves the configured Webapp URL, checks read-only `/api/status` liveness, and opens it in your default browser via ordinary navigation.
 
 **[Install in Hermes](hermes://plugin/install?repo=g3org3yo/webapp-button)** — or paste the link below into a chat / browser address bar on the machine running Hermes Desktop:
 
@@ -12,24 +12,34 @@ hermes://plugin/install?repo=g3org3yo/webapp-button
 
 ## What it gives you
 
-- **Statusbar chip "Webapp"** — live status dot (green: online · amber: starting · red: offline). Clicking it mints a one-use sign-in launch ticket via `ctx.rest('/link')` and opens the Hermes Webapp directly in your default browser, already signed in.
-- **Sidebar row "Webapp"** (`/webapp`) — displays live Webapp status, mode (`webapp` or standalone `dashboard`), bound address, **Open Webapp in Browser**, **Copy sign-in link**, and an optional auto-open toggle.
-- **No hardcoded ports, no unauthenticated sign-in gate** — queries the running gateway's `webapp-status` / `webapp-launch` control verbs (with automatic fallback to standalone `hermes dashboard` via `host_rendezvous` window tickets).
+- **Statusbar chip "Webapp"** — live status dot (green: online · red: offline). Clicking it opens the ordinary Webapp / Dashboard URL in your default browser via `ctx.os.openExternal(url)`.
+- **Sidebar row "Webapp"** (`/webapp`) — displays live liveness status, mode (`webapp`, `dashboard`, or `custom`), resolved URL, **Open Webapp in Browser**, **Copy URL**, **Web Access Settings** (`ctx.runAction('nav.settings')`), and an optional auto-open toggle.
+- **No host credentials, no private core imports** — reads configuration strictly through the public `hermes_cli.config.load_config_readonly()` API, probes the unauthenticated `/api/status` endpoint, and never touches gateway control sockets or mints sign-in tickets.
+
+## Migrating from `dashboard-button`
+
+`webapp-button` replaces the earlier `dashboard-button` plugin ID (`v1.0.x`–`v1.1.x`):
+
+1. Install `webapp-button`: `hermes plugins install g3org3yo/webapp-button --enable` (and optionally remove the old `dashboard-button` directory from `~/.hermes/plugins/dashboard-button` / `desktop-plugins/dashboard-button`).
+2. **Preferences migration**:
+   - Desktop `autoOpen` stored in `localStorage` under `hermes.plugin.dashboard-button.autoOpen` is migrated automatically to `hermes.plugin.webapp-button.autoOpen` on first load.
+   - Any `plugins.entries.dashboard-button.settings` (`webapp_url`, `probe_timeout_ms`) in `config.yaml` is read automatically as a fallback if `plugins.entries.webapp-button.settings` is not set yet.
 
 ## Requirements
 
-- Hermes **desktop** `>= 0.21.2` (earlier 0.20.x builds fail to load *any* on-disk desktop plugin; see the note below).
+- Hermes **desktop** `>= 0.21.2` (earlier 0.20.x builds fail to load *any* on-disk desktop plugin; see below).
 - Either:
-  - Hermes **Webapp** enabled on the gateway (`webapp.enabled: true` in `config.yaml`, standard in Hermes `v1.0.7+`), or
-  - standalone `hermes dashboard` running (for example via the optional watchdog).
+  - Hermes **Webapp** enabled (`webapp.enabled: true` in `config.yaml` or via **Settings → Web Access**),
+  - standalone `hermes dashboard` running, or
+  - an explicit `webapp_url` configured in plugin settings (`plugins.entries.webapp-button.settings.webapp_url`).
 
 ### Why 0.21.2 and not 0.20.x
 
-On 0.20.x the app captured the plugin-SDK namespaces at module scope, before the module defining them had run, so the app's **own** plugin loader threw `Cannot convert undefined or null to object` and every desktop plugin showed `failed` — before any plugin code ran. That is fixed upstream (commit `6c3d4a4af70`, *resolve plugin SDK namespaces lazily*), first shipped in **0.21.2**, so this plugin simply requires that version instead of shipping a workaround.
+On 0.20.x the app captured the plugin-SDK namespaces at module scope, before the module defining them had run, so the app's **own** plugin loader threw `Cannot convert undefined or null to object` and every desktop plugin showed `failed` — before any plugin code ran. That is fixed upstream (commit `6c3d4a4af70`), first shipped in **0.21.2**, so this plugin requires `>= 0.21.2`.
 
 ### Why Webapp opens in the browser instead of an iframe
 
-Hermes Webapp (`v1.0.7+`) enforces `Content-Security-Policy: frame-ancestors 'none'` and single-use launch tickets (`/webapp/launch#ticket=...`), so browsers and Electron refuse to embed it in an `<iframe>`. Webapp Button handles the ticket exchange automatically via its authenticated `dashboard/plugin_api.py` routes and opens the signed-in session in your browser.
+Hermes Webapp enforces `Content-Security-Policy: frame-ancestors 'none'`, so browsers and Electron refuse to embed it in an `<iframe>`. Webapp Button opens the clean Webapp URL in your browser using ordinary navigation; if authentication is enabled on Webapp, sign in through Webapp's normal login flow.
 
 ## Install
 
@@ -43,26 +53,24 @@ Hermes Webapp (`v1.0.7+`) enforces `Content-Security-Policy: frame-ancestors 'no
 
 To replace an existing install: `hermes://plugin/install?repo=g3org3yo/webapp-button&force=1`.
 
+## Configuration (`config_schema`)
+
+Optional settings under `plugins.entries.webapp-button.settings` in `config.yaml`:
+
+- `webapp_url` (string, default `""`): explicit `http://` or `https://` Webapp/Dashboard URL override (e.g. a Tailscale Serve or reverse-proxy URL). Credentials and fragments are stripped.
+- `probe_timeout_ms` (int, default `1500`): timeout in milliseconds (`300`–`5000`) for the read-only `/api/status` liveness probe.
+
 ## Layout
 
 ```
-plugin.yaml              manifest (id: webapp-button, version, requires_hermes, tags)
+plugin.yaml              manifest (id: webapp-button, version, requires_hermes, config_schema)
 __init__.py              agent half — intentionally empty, registers nothing
 dashboard/manifest.json  hidden dashboard manifest mounting plugin_api.py
-dashboard/plugin_api.py  authenticated routes: GET /status and GET /link
+dashboard/plugin_api.py  read-only GET /status route (no private imports, no credentials)
 desktop/plugin.js        desktop half: "Webapp" sidebar launcher + "Webapp" statusbar chip
 companion/               optional Windows auto-start watchdog for standalone `hermes dashboard`
+tests/                   unit tests for URL sanitization, config resolution, and security invariants
 ```
-
-The repo is a **single package for both halves**: `plugin.yaml` + `__init__.py` + `dashboard/` provide the gateway-mounted `/api/plugins/webapp-button/` endpoints, and `desktop/plugin.js` provides the Desktop UI. `hermes plugins validate .` runs the same gates the catalog uses (manifest, capability probe, security scan, desktop surface) and passes.
-
-## Auto-start watchdog (optional, Windows, standalone `hermes dashboard`)
-
-If you run standalone `hermes dashboard` instead of gateway `webapp.enabled: true`, [`companion/dashboard_watchdog.py`](companion/dashboard_watchdog.py) starts `hermes dashboard` whenever the port is down and stays silent when everything is fine. It uses an atomic `O_EXCL` lockfile so concurrent scheduler ticks never double-boot.
-
-## Development
-
-The desktop half is a single plain-ESM file ([`desktop/plugin.js`](desktop/plugin.js)) using `@hermes/plugin-sdk` (`ctx.rest`, `ctx.os`, `ctx.storage`).
 
 ## License
 

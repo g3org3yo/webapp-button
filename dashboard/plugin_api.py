@@ -3,111 +3,263 @@
 Mounted by the Hermes server at ``/api/plugins/webapp-button/`` and called
 from ``desktop/plugin.js`` via ``ctx.rest(...)``.
 
+Security & isolation model
+--------------------------
+* Uses only public Hermes configuration APIs (``hermes_cli.config``).
+* Never uses private gateway control sockets, host credentials, session tokens,
+  or sign-in ticket minting.
+* Performs only a read-only ``GET /api/status`` liveness probe against the
+  resolved local/configured Webapp or Dashboard endpoint and returns an ordinary
+  navigation URL.
+
 Routes
 ------
-GET /status -> {ok, up, state, mode, url, reason}
-GET /link   -> {ok, mode, url, private, expires_in_seconds, sign_in}
+GET /status -> {ok, up, state, mode, url, enabled, reason}
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
-from pathlib import Path
-from typing import Any, Dict, Optional
+import urllib.error
+import urllib.request
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter
 
 router = APIRouter()
 
+DEFAULT_WEBAPP_HOST = "127.0.0.1"
+DEFAULT_WEBAPP_PORT = 9120
+DEFAULT_DASHBOARD_HOST = "127.0.0.1"
+DEFAULT_DASHBOARD_PORT = 9119
+DEFAULT_PROBE_TIMEOUT_MS = 1500
+MIN_PROBE_TIMEOUT_MS = 300
+MAX_PROBE_TIMEOUT_MS = 5000
+_WILDCARD_HOSTS = {"", "0.0.0.0", "::", "[::]"}
 
-def _launch_home() -> Path:
-    """Return the gateway launch profile home where the private control socket lives."""
+
+def _read_config() -> Dict[str, Any]:
+    """Read Hermes config using the public read-only config API."""
     try:
-        from hermes_cli.config import get_process_hermes_home
-        return Path(get_process_hermes_home())
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly()
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
-        from hermes_constants import get_hermes_home
-        return Path(get_hermes_home())
+        return {}
 
 
-def _active_profile_name(requested: Optional[str] = None) -> Optional[str]:
-    if requested:
-        return requested
+def _plugin_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Read plugin settings with fallback from legacy ``dashboard-button``."""
+    plugins = cfg.get("plugins")
+    if not isinstance(plugins, dict):
+        return {}
+    entries = plugins.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    for plugin_id in ("webapp-button", "dashboard-button"):
+        entry = entries.get(plugin_id)
+        if isinstance(entry, dict) and isinstance(entry.get("settings"), dict):
+            return entry["settings"]
+    return {}
+
+
+def _format_host_for_url(host: str) -> str:
+    clean = host.strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    if clean in _WILDCARD_HOSTS:
+        return "127.0.0.1"
     try:
-        from hermes_constants import get_hermes_home, hermes_home_key
-        launch = _launch_home()
-        current = Path(get_hermes_home())
-        if hermes_home_key(current) != hermes_home_key(launch):
-            from hermes_cli.profiles import get_active_profile_name
-            return get_active_profile_name()
-    except Exception:
+        addr = ipaddress.ip_address(clean)
+        if addr.version == 6:
+            return f"[{clean}]"
+    except ValueError:
         pass
-    return None
+    return clean
 
 
-def _control_query(verb: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    from hermes_cli.gateway_client import private_control_query
-
-    payload = json.dumps({
-        "protocol": 1,
-        "id": 1,
-        "verb": verb,
-        "params": params or {},
-    }).encode("utf-8") + b"\n"
-    raw = private_control_query(_launch_home(), payload)
-    data = json.loads(raw.decode("utf-8"))
-    if not data.get("ok"):
-        raise RuntimeError(data.get("error") or f"control verb {verb!r} failed")
-    result = data.get("result")
-    return result if isinstance(result, dict) else {}
-
-
-def _standalone_dashboard_record():
-    """Fallback probe for standalone ``hermes dashboard`` when gateway webapp is off."""
-    from gateway import host_rendezvous as hr
-    from hermes_cli.url_utils import format_url_host
-
-    for role in ("dashboard", "webapp"):
-        record = hr.read_record(role)
-        if record is None:
-            continue
-        identity = hr.probe_owner(record)
-        if identity and identity.get("servesSpa"):
-            origin = f"http://{format_url_host(hr.dial_host(record))}:{record.port}"
-            return record, origin
-    return None, None
-
-
-@router.get("/status")
-def status() -> Dict[str, Any]:
+def _normalize_port(value: Any, default: int) -> int:
     try:
-        res = _control_query("webapp-status")
-        state = str(res.get("state") or "unknown")
-        url = res.get("url") or ""
-        reason = res.get("reason") or ""
-        if state != "off":
+        port = int(value)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def _clamp_timeout_seconds(value: Any) -> float:
+    try:
+        ms = int(value)
+    except (TypeError, ValueError):
+        ms = DEFAULT_PROBE_TIMEOUT_MS
+    ms = max(MIN_PROBE_TIMEOUT_MS, min(MAX_PROBE_TIMEOUT_MS, ms))
+    return ms / 1000.0
+
+
+def sanitize_http_url(raw: Any) -> str:
+    """Return a clean http(s) URL without credentials, query tokens, or fragments."""
+    if not isinstance(raw, str):
+        return ""
+    candidate = raw.strip()
+    if not candidate:
+        return ""
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return ""
+    if not parts.hostname or parts.username or parts.password:
+        return ""
+    host_fmt = _format_host_for_url(parts.hostname)
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    path = parts.path or "/"
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _build_local_origin(host: Any, port: Any, default_host: str, default_port: int) -> str:
+    host_str = str(host).strip() if isinstance(host, str) and host.strip() else default_host
+    dial_host = _format_host_for_url(host_str)
+    dial_port = _normalize_port(port, default_port)
+    return f"http://{dial_host}:{dial_port}"
+
+
+def _probe_status_endpoint(base_url: str, timeout_s: float) -> Tuple[bool, str]:
+    """Read-only GET ``/api/status`` probe with no credentials or redirects."""
+    clean = sanitize_http_url(base_url)
+    if not clean:
+        return False, "Invalid URL"
+    parts = urlsplit(clean)
+    status_url = urlunsplit((parts.scheme, parts.netloc, "/api/status", "", ""))
+    req = urllib.request.Request(
+        status_url,
+        method="GET",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return False, f"HTTP {resp.status}"
+            body = resp.read(16384).decode("utf-8", errors="replace")
+            data = json.loads(body)
+            if isinstance(data, dict):
+                return True, ""
+            return False, "Unexpected /api/status response"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def resolve_targets(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve ordinary Webapp / Dashboard URLs and probe targets from config."""
+    settings = _plugin_settings(cfg)
+    timeout_s = _clamp_timeout_seconds(settings.get("probe_timeout_ms"))
+    custom_url = sanitize_http_url(settings.get("webapp_url"))
+
+    raw_webapp = cfg.get("webapp")
+    webapp_cfg: Dict[str, Any] = raw_webapp if isinstance(raw_webapp, dict) else {}
+    webapp_enabled = webapp_cfg.get("enabled") is True
+    webapp_local = _build_local_origin(
+        webapp_cfg.get("host"),
+        webapp_cfg.get("port"),
+        DEFAULT_WEBAPP_HOST,
+        DEFAULT_WEBAPP_PORT,
+    )
+    webapp_public = sanitize_http_url(webapp_cfg.get("public_url"))
+    webapp_url = webapp_public or f"{webapp_local}/"
+
+    raw_dash = cfg.get("dashboard")
+    dash_cfg: Dict[str, Any] = raw_dash if isinstance(raw_dash, dict) else {}
+    dash_local = _build_local_origin(
+        dash_cfg.get("host"),
+        dash_cfg.get("port"),
+        DEFAULT_DASHBOARD_HOST,
+        DEFAULT_DASHBOARD_PORT,
+    )
+    dash_public = sanitize_http_url(dash_cfg.get("public_url"))
+    dash_url = dash_public or f"{dash_local}/"
+
+    return {
+        "timeout_s": timeout_s,
+        "custom_url": custom_url,
+        "webapp_enabled": webapp_enabled,
+        "webapp_local": webapp_local,
+        "webapp_url": webapp_url,
+        "dash_local": dash_local,
+        "dash_url": dash_url,
+    }
+
+
+def compute_status(
+    cfg: Optional[Dict[str, Any]] = None,
+    probe_fn=_probe_status_endpoint,
+) -> Dict[str, Any]:
+    """Compute ordinary-navigation Webapp/Dashboard status without host secrets."""
+    resolved_cfg = cfg if cfg is not None else _read_config()
+    targets = resolve_targets(resolved_cfg)
+    timeout_s = targets["timeout_s"]
+
+    if targets["custom_url"]:
+        up, err = probe_fn(targets["custom_url"], timeout_s)
+        return {
+            "ok": True,
+            "up": up,
+            "state": "serving" if up else "off",
+            "mode": "custom",
+            "url": targets["custom_url"],
+            "enabled": True,
+            "reason": "" if up else (err or "Configured Webapp URL did not respond on /api/status."),
+        }
+
+    webapp_reason = ""
+    if targets["webapp_enabled"]:
+        up, err = probe_fn(targets["webapp_local"], timeout_s)
+        if not up and targets["webapp_url"] != f"{targets['webapp_local']}/":
+            up, err = probe_fn(targets["webapp_url"], timeout_s)
+        if up:
             return {
                 "ok": True,
-                "up": state == "serving",
-                "state": state,
+                "up": True,
+                "state": "serving",
                 "mode": "webapp",
-                "url": url,
-                "reason": reason,
+                "url": targets["webapp_url"],
+                "enabled": True,
+                "reason": "",
             }
-    except Exception as exc:
-        gw_err = str(exc)
-    else:
-        gw_err = ""
+        webapp_reason = err or "Webapp listener is not responding yet."
 
-    record, origin = _standalone_dashboard_record()
-    if record is not None and origin:
+    # Check standalone `hermes dashboard` on its ordinary local/configured endpoint
+    dash_up, dash_err = probe_fn(targets["dash_local"], timeout_s)
+    if dash_up:
         return {
             "ok": True,
             "up": True,
             "state": "serving",
             "mode": "dashboard",
-            "url": origin,
+            "url": targets["dash_url"],
+            "enabled": targets["webapp_enabled"],
             "reason": "",
+        }
+
+    if targets["webapp_enabled"]:
+        return {
+            "ok": True,
+            "up": False,
+            "state": "off",
+            "mode": "webapp",
+            "url": targets["webapp_url"],
+            "enabled": True,
+            "reason": webapp_reason or dash_err or "Webapp is enabled but not responding yet.",
         }
 
     return {
@@ -115,60 +267,12 @@ def status() -> Dict[str, Any]:
         "up": False,
         "state": "off",
         "mode": "webapp",
-        "url": "",
-        "reason": gw_err or "Webapp is disabled or stopped.",
+        "url": targets["webapp_url"],
+        "enabled": False,
+        "reason": "Webapp is disabled in config.yaml (enable Web Access in Settings, or start `hermes dashboard`).",
     }
 
 
-@router.get("/link")
-def link(profile: Optional[str] = None) -> Dict[str, Any]:
-    prof = _active_profile_name(profile)
-    params = {"profile": prof} if prof else {}
-    try:
-        res = _control_query("webapp-launch", params)
-        url = res.get("url")
-        if url:
-            return {
-                "ok": True,
-                "mode": "webapp",
-                "url": url,
-                "private": res.get("private"),
-                "expires_in_seconds": res.get("expires_in_seconds"),
-                "sign_in": bool(res.get("sign_in", False)),
-            }
-    except Exception as exc:
-        gw_err = str(exc)
-    else:
-        gw_err = "webapp-launch returned no URL"
-
-    # Fallback: standalone `hermes dashboard` rendezvous window ticket
-    try:
-        record, origin = _standalone_dashboard_record()
-        if record is not None and origin:
-            import httpx
-            from gateway import host_rendezvous as hr
-            from hermes_cli.web_routers.webapp import WINDOW_TICKET_TTL_SECONDS, launch_link
-
-            token = hr.read_token(record.role)
-            if token:
-                ans = httpx.post(
-                    f"{origin}/api/webapp/window-ticket",
-                    headers={"X-Hermes-Session-Token": token},
-                    timeout=5.0,
-                    trust_env=False,
-                )
-                if ans.status_code == 200:
-                    ticket = ans.json()["ticket"]
-                    query = f"?profile={prof}" if prof else ""
-                    return {
-                        "ok": True,
-                        "mode": "dashboard",
-                        "url": launch_link(origin, ticket, query),
-                        "private": False,
-                        "expires_in_seconds": WINDOW_TICKET_TTL_SECONDS,
-                        "sign_in": False,
-                    }
-    except Exception as exc:
-        return {"ok": False, "error": f"{gw_err}; standalone fallback failed: {exc}"}
-
-    return {"ok": False, "error": gw_err}
+@router.get("/status")
+def status() -> Dict[str, Any]:
+    return compute_status()

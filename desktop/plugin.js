@@ -2,15 +2,14 @@
  * Hermes desktop plugin: "Webapp Button" (package id: webapp-button).
  *
  * One-click access to the Hermes Webapp (or standalone Dashboard) from the
- * Hermes Desktop app:
- *   - Statusbar chip "Webapp" with a live status dot: mints a fresh one-use
- *     sign-in launch link via `/api/plugins/webapp-button/link` (`ctx.rest`)
- *     and opens it in your default browser already signed in to the Webapp menu.
- *   - Sidebar row "Webapp" (`/webapp`): shows live Webapp status, URL,
- *     one-click "Open Webapp in Browser" and "Copy sign-in link" actions, plus
- *     an optional auto-open toggle (since Hermes 1.0.7+ Webapp enforces
- *     `Content-Security-Policy: frame-ancestors 'none'` and single-use launch
- *     tickets, it cannot be embedded in an iframe).
+ * Hermes Desktop app using ordinary browser navigation and supported host actions:
+ *   - Statusbar chip "Webapp" with a live liveness dot: opens the ordinary
+ *     Webapp / Dashboard URL in your default browser (never mints sign-in
+ *     tickets or touches host credentials).
+ *   - Sidebar row "Webapp" (`/webapp`): shows live status, mode (`webapp`,
+ *     `dashboard`, or `custom`), ordinary URL, "Open Webapp in Browser",
+ *     "Copy URL", "Open Settings" (`ctx.runAction('nav.settings')`), and an
+ *     optional auto-open toggle (automatically migrated from `dashboard-button`).
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  * Only these imports resolve: @hermes/plugin-sdk, react, react/jsx-runtime.
@@ -20,17 +19,26 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 const ID = 'webapp-button'
+const LEGACY_ID = 'dashboard-button'
 const ROUTE_PATH = '/webapp'
 const POLL_MS = 5000
 const CHIP_POLL_MS = 10000
-const START_WAIT_TRIES = 40 // ~2 min max wait while Webapp is starting
+const AUTO_OPEN_KEY = `hermes.plugin.${ID}.autoOpen`
+const LEGACY_AUTO_OPEN_KEY = `hermes.plugin.${LEGACY_ID}.autoOpen`
 
 let os = null
 let rest = null
 let storage = null
+let runActionFn = null
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function isSafeHttpUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return false
+  try {
+    const parsed = new URL(raw.trim())
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 function isMountError(err) {
@@ -49,53 +57,47 @@ async function fetchStatus() {
   return apiGet('/status')
 }
 
-async function fetchLaunchLink() {
-  const res = await apiGet('/link')
-  if (!res || !res.ok || !res.url) {
-    throw new Error((res && res.error) || 'Could not obtain a Webapp launch link.')
-  }
-  return res
-}
-
 async function openUrlExternal(url) {
+  if (!isSafeHttpUrl(url)) return false
   if (os && typeof os.openExternal === 'function') {
     const ok = await os.openExternal(url)
     if (ok !== false) return true
   }
   // Inside a browser Webapp tab, Electron os.openExternal returns false; fall back to window.open.
   if (typeof window !== 'undefined' && typeof window.open === 'function') {
-    const win = window.open(url, '_blank', 'noopener')
+    const win = window.open(url, '_blank', 'noopener,noreferrer')
     if (win) return true
   }
+  return false
+}
+
+function openSettingsPage() {
+  haptic('tap')
+  if (typeof runActionFn === 'function') {
+    const result = runActionFn('nav.settings')
+    if (result && result.ok !== false) return true
+  }
+  host.notify({
+    kind: 'info',
+    message: 'Open Settings -> Web Access to enable Hermes Webapp.'
+  })
   return false
 }
 
 async function openInBrowser() {
   haptic('tap')
   try {
-    let st = await fetchStatus()
-    if (!st.up && st.state === 'starting') {
-      host.notify({
-        kind: 'info',
-        message: 'Hermes Webapp is starting — it will open automatically once ready.'
-      })
-      for (let i = 0; i < START_WAIT_TRIES; i++) {
-        await sleep(3000)
-        st = await fetchStatus()
-        if (st.up || st.state === 'off') break
-      }
-    }
-    if (!st.up) {
+    const st = await fetchStatus()
+    if (!st || !st.up || !isSafeHttpUrl(st.url)) {
       host.notify({
         kind: 'error',
         message:
-          st.reason ||
-          'Hermes Webapp is not running. Enable `webapp.enabled: true` in config.yaml and restart the gateway.'
+          (st && st.reason) ||
+          'Hermes Webapp is not running. Enable Web Access in Settings or start `hermes dashboard`.'
       })
       return false
     }
-    const link = await fetchLaunchLink()
-    const opened = await openUrlExternal(link.url)
+    const opened = await openUrlExternal(st.url)
     if (!opened) {
       host.notify({ kind: 'error', message: 'Could not open the browser automatically.' })
       return false
@@ -115,7 +117,7 @@ async function openInBrowser() {
   }
 }
 
-/** {state: 'checking'|'up'|'starting'|'down'|'nomount', data, error, refresh} */
+/** {state: 'checking'|'up'|'down'|'nomount', data, error, refresh} */
 function useWebappStatus(pollMs) {
   const [state, setState] = useState('checking')
   const [data, setData] = useState(null)
@@ -134,13 +136,7 @@ function useWebappStatus(pollMs) {
         if (!alive) return
         setData(res)
         setError(null)
-        if (res && res.up) {
-          setState('up')
-        } else if (res && res.state === 'starting') {
-          setState('starting')
-        } else {
-          setState('down')
-        }
+        setState(res && res.up ? 'up' : 'down')
       } catch (err) {
         if (!alive) return
         setError(String((err && err.message) || err))
@@ -164,15 +160,13 @@ function WebappChip() {
   const dot =
     state === 'up'
       ? 'bg-(--ui-success)'
-      : state === 'starting'
-        ? 'bg-amber-400'
-        : state === 'down' || state === 'nomount'
-          ? 'bg-(--ui-danger,#f87171)'
-          : 'bg-(--ui-text-quaternary)'
+      : state === 'down' || state === 'nomount'
+        ? 'bg-(--ui-danger,#f87171)'
+        : 'bg-(--ui-text-quaternary)'
 
   const title =
     state === 'up'
-      ? `Open Hermes Webapp (${(data && data.url) || 'signed in'}) in browser`
+      ? `Open Hermes Webapp (${(data && data.url) || 'ordinary browser tab'})`
       : state === 'nomount'
         ? 'Webapp Button backend not loaded (click for details)'
         : 'Hermes Webapp is offline (click to check)'
@@ -195,10 +189,23 @@ function WebappChip() {
 function readAutoOpen() {
   try {
     if (storage && typeof storage.get === 'function') {
-      return Boolean(storage.get('autoOpen'))
+      const current = storage.get('autoOpen')
+      if (current !== undefined && current !== null) {
+        return Boolean(current)
+      }
     }
     if (typeof localStorage !== 'undefined') {
-      return localStorage.getItem('hermes.plugin.webapp-button.autoOpen') === '1'
+      const currentLs = localStorage.getItem(AUTO_OPEN_KEY)
+      if (currentLs !== null) {
+        return currentLs === '1'
+      }
+      // Migration from legacy `dashboard-button` plugin id.
+      const legacyLs = localStorage.getItem(LEGACY_AUTO_OPEN_KEY)
+      if (legacyLs !== null) {
+        const migrated = legacyLs === '1'
+        writeAutoOpen(migrated)
+        return migrated
+      }
     }
   } catch {}
   return false
@@ -210,7 +217,7 @@ function writeAutoOpen(val) {
       storage.set('autoOpen', Boolean(val))
     }
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('hermes.plugin.webapp-button.autoOpen', val ? '1' : '0')
+      localStorage.setItem(AUTO_OPEN_KEY, val ? '1' : '0')
     }
   } catch {}
 }
@@ -238,24 +245,25 @@ function WebappPage() {
     }
   }
 
-  const handleCopyLink = async () => {
+  const handleCopyUrl = async () => {
     haptic('tap')
+    const url = data && isSafeHttpUrl(data.url) ? data.url : ''
+    if (!url) {
+      host.notify({ kind: 'error', message: 'No Webapp URL is available yet.' })
+      return
+    }
     try {
-      const link = await fetchLaunchLink()
       let ok = false
       if (os && typeof os.writeClipboard === 'function') {
-        ok = (await os.writeClipboard(link.url)) !== false
+        ok = (await os.writeClipboard(url)) !== false
       } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(link.url)
+        await navigator.clipboard.writeText(url)
         ok = true
       }
       if (ok) {
         setCopied(true)
         setTimeout(() => setCopied(false), 3000)
-        host.notify({
-          kind: 'info',
-          message: 'Copied one-use sign-in link (valid for 60 seconds).'
-        })
+        host.notify({ kind: 'info', message: 'Copied Webapp URL to clipboard.' })
       } else {
         host.notify({ kind: 'error', message: 'Could not write to clipboard.' })
       }
@@ -274,22 +282,20 @@ function WebappPage() {
   const statusText =
     state === 'up'
       ? 'Online'
-      : state === 'starting'
-        ? 'Starting…'
-        : state === 'nomount'
-          ? 'Backend not loaded'
-          : state === 'down'
-            ? 'Offline'
-            : 'Checking…'
+      : state === 'nomount'
+        ? 'Backend not loaded'
+        : state === 'down'
+          ? 'Offline'
+          : 'Checking…'
 
   const statusTone =
     state === 'up'
       ? 'text-(--ui-success)'
-      : state === 'starting'
-        ? 'text-amber-400'
-        : state === 'down' || state === 'nomount'
-          ? 'text-(--ui-danger,#f87171)'
-          : 'text-(--ui-text-tertiary)'
+      : state === 'down' || state === 'nomount'
+        ? 'text-(--ui-danger,#f87171)'
+        : 'text-(--ui-text-tertiary)'
+
+  const hasUrl = Boolean(data && isSafeHttpUrl(data.url))
 
   return jsxs('div', {
     className: 'flex h-full w-full min-h-0 flex-col',
@@ -332,7 +338,7 @@ function WebappPage() {
               jsx('div', {
                 className: 'mt-1.5 leading-relaxed text-(--ui-text-tertiary)',
                 children:
-                  'Opens the Hermes Webapp in your browser with a fresh single-use sign-in ticket so you land directly in the workspace menu.'
+                  'Opens the configured Hermes Webapp (or standalone Dashboard) URL in your default browser via ordinary navigation.'
               }),
               jsxs('div', {
                 className: 'mt-4 space-y-1.5 rounded border border-(--ui-stroke-secondary) px-3 py-2.5',
@@ -412,25 +418,32 @@ function WebappPage() {
                 children: [
                   jsx('button', {
                     type: 'button',
-                    disabled: busy || state === 'nomount',
+                    disabled: busy || state !== 'up' || !hasUrl,
                     className: cn(
                       'rounded bg-(--ui-accent,#3b82f6) px-3 py-1.5 text-xs font-medium text-white transition-opacity',
-                      busy || state === 'nomount' ? 'opacity-50' : 'hover:opacity-90'
+                      busy || state !== 'up' || !hasUrl ? 'opacity-50' : 'hover:opacity-90'
                     ),
                     onClick: handleOpen,
                     children: busy ? 'Opening…' : 'Open Webapp in Browser ↗'
                   }),
                   jsx('button', {
                     type: 'button',
-                    disabled: state !== 'up',
+                    disabled: !hasUrl,
                     className: cn(
                       'rounded border border-(--ui-stroke-secondary) px-3 py-1.5 text-xs text-(--ui-text-secondary) transition-colors',
-                      state !== 'up'
+                      !hasUrl
                         ? 'opacity-50'
                         : 'hover:bg-(--chrome-action-hover) hover:text-foreground'
                     ),
-                    onClick: handleCopyLink,
-                    children: copied ? 'Copied ✓' : 'Copy sign-in link'
+                    onClick: handleCopyUrl,
+                    children: copied ? 'Copied ✓' : 'Copy URL'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className:
+                      'rounded border border-(--ui-stroke-secondary) px-3 py-1.5 text-xs text-(--ui-text-secondary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground',
+                    onClick: openSettingsPage,
+                    children: 'Web Access Settings'
                   })
                 ]
               }),
@@ -449,7 +462,7 @@ function WebappPage() {
               jsx('div', {
                 className: 'mt-3 text-[0.6875rem] leading-relaxed text-(--ui-text-quaternary)',
                 children:
-                  'Note: Hermes Webapp (v1.0.7+) sets `frame-ancestors \'none\'` and requires one-use launch tickets, so it opens in a full browser tab instead of an embedded iframe.'
+                  'Note: Hermes Webapp sets `frame-ancestors \'none\'`, so it opens as an ordinary full browser tab instead of an embedded iframe. If authentication is enabled, sign in through Webapp normally.'
               })
             ]
           })
@@ -466,6 +479,7 @@ export default {
     os = ctx.os
     rest = typeof ctx.rest === 'function' ? ctx.rest : null
     storage = ctx.storage || null
+    runActionFn = typeof ctx.runAction === 'function' ? ctx.runAction : null
 
     ctx.register({
       id: 'route',
