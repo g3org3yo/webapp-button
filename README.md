@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/g3org3yo/webapp-button?label=download)](https://github.com/g3org3yo/webapp-button/releases/latest)
 
-One-click access to the **Hermes Webapp** (or standalone Dashboard) from the Hermes Desktop app — resolves the configured Webapp URL, checks read-only `/api/status` liveness, and opens it in your default browser via ordinary navigation.
+One-click access to the **Hermes Webapp** (or standalone Dashboard) from the Hermes Desktop app — resolves the configured Webapp URL, checks read-only `/api/status` liveness, and opens it in your default browser **already signed in**, via a one-use launch ticket minted by the backend (the same handoff `hermes webapp` prints).
 
 **[Install in Hermes](hermes://plugin/install?repo=g3org3yo/webapp-button)** — or paste the link below into a chat / browser address bar on the machine running Hermes Desktop:
 
@@ -12,9 +12,9 @@ hermes://plugin/install?repo=g3org3yo/webapp-button
 
 ## What it gives you
 
-- **Statusbar chip "Webapp"** — live status dot (green: online · red: offline). Clicking it opens the ordinary Webapp / Dashboard URL in your default browser via `ctx.os.openExternal(url)`.
+- **Statusbar chip "Webapp"** — live status dot (green: online · red: offline). Clicking it opens the Webapp / Dashboard in your default browser via `ctx.os.openExternal(url)`, signed in automatically through a one-use launch ticket (`GET /api/plugins/webapp-button/launch-url`); falls back to the plain URL when ticket minting is unavailable.
 - **Sidebar row "Webapp"** (`/webapp`) — displays live liveness status, mode (`webapp`, `dashboard`, or `custom`), resolved URL, **Open Webapp in Browser**, **Copy URL**, **Web Access Settings** (`ctx.runAction('nav.settings')`), and an optional auto-open toggle.
-- **No host credentials, no private core imports** — reads configuration strictly through the public `hermes_cli.config.load_config_readonly()` API, probes the unauthenticated `/api/status` endpoint, and never touches gateway control sockets or mints sign-in tickets.
+- **No host credentials, no private core imports** — reads configuration strictly through the public `hermes_cli.config.load_config_readonly()` API, probes the unauthenticated `/api/status` endpoint, and never touches gateway control sockets. Sign-in happens through the public one-use launch-ticket helpers (`hermes_cli.web_routers.webapp`), exactly like `hermes webapp`.
 
 ## Migrating from `dashboard-button`
 
@@ -39,7 +39,7 @@ On 0.20.x the app captured the plugin-SDK namespaces at module scope, before the
 
 ### Why Webapp opens in the browser instead of an iframe
 
-Hermes Webapp enforces `Content-Security-Policy: frame-ancestors 'none'`, so browsers and Electron refuse to embed it in an `<iframe>`. Webapp Button opens the clean Webapp URL in your browser using ordinary navigation; if authentication is enabled on Webapp, sign in through Webapp's normal login flow.
+Hermes Webapp enforces `Content-Security-Policy: frame-ancestors 'none'`, so browsers and Electron refuse to embed it in an `<iframe>`. Webapp Button opens the Webapp URL in your browser using ordinary navigation, carrying a one-use launch ticket so authentication completes automatically — no manual sign-in screen, even when Webapp auth is enabled.
 
 ## Install
 
@@ -66,7 +66,7 @@ Optional settings under `plugins.entries.webapp-button.settings` in `config.yaml
 plugin.yaml              manifest (id: webapp-button, version, requires_hermes, config_schema)
 __init__.py              agent half — intentionally empty, registers nothing
 dashboard/manifest.json  hidden dashboard manifest mounting plugin_api.py
-dashboard/plugin_api.py  read-only GET /status route (no private imports, no credentials)
+dashboard/plugin_api.py  read-only GET /status + GET /launch-url routes (public imports only, no credentials)
 desktop/plugin.js        desktop half: "Webapp" sidebar launcher + "Webapp" statusbar chip
 companion/               optional Windows auto-start watchdog for standalone `hermes dashboard`
 tests/                   unit tests for URL sanitization, config resolution, and security invariants
