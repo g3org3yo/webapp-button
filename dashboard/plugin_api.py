@@ -6,15 +6,17 @@ from ``desktop/plugin.js`` via ``ctx.rest(...)``.
 Security & isolation model
 --------------------------
 * Uses only public Hermes configuration APIs (``hermes_cli.config``).
-* Never uses private gateway control sockets, host credentials, session tokens,
-  or sign-in ticket minting.
+* Mints one-use Webapp launch tickets through the public ``web_routers.webapp``
+  helpers (the same handoff ``hermes webapp`` prints), so the opened browser
+  signs in automatically; never touches host credentials or control sockets.
 * Performs only a read-only ``GET /api/status`` liveness probe against the
   resolved local/configured Webapp or Dashboard endpoint and returns an ordinary
   navigation URL.
 
 Routes
 ------
-GET /status -> {ok, up, state, mode, url, enabled, reason}
+GET /status     -> {ok, up, state, mode, url, enabled, reason}
+GET /launch-url -> {url, launch_url}
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import urllib.request
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 router = APIRouter()
 
@@ -276,3 +278,28 @@ def compute_status(
 @router.get("/status")
 def status() -> Dict[str, Any]:
     return compute_status()
+
+
+@router.get("/launch-url")
+def launch_url(request: Request) -> Dict[str, Any]:
+    """One-use signed launch URL for the resolved Webapp/Dashboard origin.
+
+    Mints the same handoff ticket ``hermes webapp`` prints, so opening the
+    returned URL signs the browser in automatically instead of showing the
+    "Sign in to Hermes" screen. Falls back to the plain URL when ticket
+    minting is unavailable (e.g. non-private surface).
+    """
+    st = compute_status()
+    plain = st.get("url") or ""
+    result: Dict[str, Any] = {"url": plain, "launch_url": plain}
+    if not st.get("up") or not plain:
+        return result
+    try:
+        from hermes_cli.web_routers.webapp import launch_link, mint_printed_launch_ticket
+
+        parts = urlsplit(plain)
+        origin = f"{parts.scheme}://{parts.netloc}"
+        result["launch_url"] = launch_link(origin, mint_printed_launch_ticket(request.app.state))
+    except Exception:
+        pass  # keep the plain URL
+    return result

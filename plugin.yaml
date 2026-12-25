@@ -1,6 +1,6 @@
 manifest_version: 1
 name: webapp-button
-version: "1.3.0"
+version: "1.4.0"
 kind: standalone
 description: >
   Webapp Button — one-click access to the Hermes Webapp (or standalone

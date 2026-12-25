@@ -4,8 +4,9 @@
  * One-click access to the Hermes Webapp (or standalone Dashboard) from the
  * Hermes Desktop app using ordinary browser navigation and supported host actions:
  *   - Statusbar chip "Webapp" with a live liveness dot: opens the ordinary
- *     Webapp / Dashboard URL in your default browser (never mints sign-in
- *     tickets or touches host credentials).
+ *     Webapp / Dashboard URL in your default browser, signed in automatically
+ *     via a one-use launch ticket minted by the backend (falls back to the
+ *     plain URL when ticket minting is unavailable).
  *   - Sidebar row "Webapp" (`/webapp`): shows live status, mode (`webapp`,
  *     `dashboard`, or `custom`), ordinary URL, "Open Webapp in Browser",
  *     "Copy URL", "Open Settings" (`ctx.runAction('nav.settings')`), and an
@@ -97,7 +98,17 @@ async function openInBrowser() {
       })
       return false
     }
-    const opened = await openUrlExternal(st.url)
+    // Prefer the one-use signed launch URL so the browser signs in automatically
+    // instead of landing on the "Sign in to Hermes" screen. Fall back to the
+    // plain URL when the backend cannot mint a ticket.
+    let target = st.url
+    try {
+      const launched = await apiGet('/launch-url')
+      if (launched && isSafeHttpUrl(launched.launch_url)) target = launched.launch_url
+    } catch {
+      /* keep plain URL */
+    }
+    const opened = await openUrlExternal(target)
     if (!opened) {
       host.notify({ kind: 'error', message: 'Could not open the browser automatically.' })
       return false

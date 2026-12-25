@@ -7,7 +7,7 @@ The plugin's active logic lives in two halves:
   using ordinary browser navigation and supported host actions.
 """
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 def register(ctx) -> None:  # noqa: ARG001 - loader contract, nothing to register
