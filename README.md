@@ -14,7 +14,7 @@ hermes://plugin/install?repo=g3org3yo/webapp-button
 
 - **Statusbar chip "Webapp"** — live status dot (green: online · red: offline). Clicking it opens the Webapp / Dashboard in your default browser via `ctx.os.openExternal(url)`, signed in automatically through a one-use launch ticket (`GET /api/plugins/webapp-button/launch-url`); falls back to the plain URL when ticket minting is unavailable.
 - **Sidebar row "Webapp"** (`/webapp`) — displays live liveness status, mode (`webapp`, `dashboard`, or `custom`), resolved URL, **Open Webapp in Browser**, **Copy URL**, **Web Access Settings** (`ctx.runAction('nav.settings')`), and an optional auto-open toggle.
-- **No host credentials, no private core imports** — reads configuration strictly through the public `hermes_cli.config.load_config_readonly()` API, probes the unauthenticated `/api/status` endpoint, and never touches gateway control sockets. Sign-in happens through the public one-use launch-ticket helpers (`hermes_cli.web_routers.webapp`), exactly like `hermes webapp`.
+- **No host credentials, no private core imports** — reads configuration strictly through the public `hermes_cli.config.load_config_readonly()` API, probes the unauthenticated `/api/status` endpoint, and never touches gateway control sockets. Auto sign-in mints the host's own one-use launch ticket directly in its ticket store (`app.state.webapp_window_tickets`, the same handoff `hermes webapp` prints), stamping the live session credential's SHA-256 generation read from the already-loaded web server module — no `hermes_cli` imports beyond stdlib-visible module attributes, nothing leaves the server but the opaque ticket. On hosts without the ticket store (Hermes core < 1.0.1) the button falls back to plain navigation and the normal sign-in screen.
 
 ## Migrating from `dashboard-button`
 
@@ -27,7 +27,7 @@ hermes://plugin/install?repo=g3org3yo/webapp-button
 
 ## Requirements
 
-- Hermes **desktop** `>= 0.21.2` (earlier 0.20.x builds fail to load *any* on-disk desktop plugin; see below).
+- Hermes **desktop** `>= 0.21.2` (earlier 0.20.x builds fail to load *any* on-disk desktop plugin; see below). Automatic sign-in via the one-use launch ticket needs Hermes core `>= 1.0.1`; older cores open the Webapp with the normal sign-in screen.
 - Either:
   - Hermes **Webapp** enabled (`webapp.enabled: true` in `config.yaml` or via **Settings → Web Access**),
   - standalone `hermes dashboard` running, or

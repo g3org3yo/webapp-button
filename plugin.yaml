@@ -1,6 +1,6 @@
 manifest_version: 1
 name: webapp-button
-version: "1.4.0"
+version: "1.4.1"
 kind: standalone
 description: >
   Webapp Button — one-click access to the Hermes Webapp (or standalone
@@ -10,7 +10,7 @@ description: >
 author: g3org3yo
 license: MIT
 homepage: https://github.com/g3org3yo/webapp-button
-requires_hermes: ">=0.21.2"
+requires_hermes: ">=1.0.1"
 provides_tools: []
 provides_hooks: []
 tags: [desktop, webapp, dashboard, ui]

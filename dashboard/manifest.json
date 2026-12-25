@@ -3,7 +3,7 @@
   "label": "Webapp Button",
   "description": "Backend for Webapp Button: resolves the configured Hermes Webapp / Dashboard URL and checks read-only liveness.",
   "icon": "LayoutDashboard",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "tab": {
     "hidden": true
   },

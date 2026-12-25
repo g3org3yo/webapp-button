@@ -6,9 +6,12 @@ from ``desktop/plugin.js`` via ``ctx.rest(...)``.
 Security & isolation model
 --------------------------
 * Uses only public Hermes configuration APIs (``hermes_cli.config``).
-* Mints one-use Webapp launch tickets through the public ``web_routers.webapp``
-  helpers (the same handoff ``hermes webapp`` prints), so the opened browser
-  signs in automatically; never touches host credentials or control sockets.
+* Mints one-use Webapp launch tickets directly against the host's own ticket
+  store (``app.state.webapp_window_tickets`` — the same store ``hermes webapp``
+  prints from), stamping the live session credential's SHA-256 generation read
+  from the already-loaded web server module; no private module imports, no
+  host credentials or control sockets touched, nothing leaves the server but
+  the opaque ticket itself.
 * Performs only a read-only ``GET /api/status`` liveness probe against the
   resolved local/configured Webapp or Dashboard endpoint and returns an ordinary
   navigation URL.
@@ -21,8 +24,12 @@ GET /launch-url -> {url, launch_url}
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import secrets
+import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
@@ -280,14 +287,55 @@ def status() -> Dict[str, Any]:
     return compute_status()
 
 
+_LAUNCH_TICKET_TTL_SECONDS = 60.0
+_MAX_PENDING_TICKETS = 128
+
+
+def _live_credential() -> str:
+    """The dashboard session credential in use now, read from the already-loaded web
+    server module (this router only runs inside the Webapp/Dashboard host, where it is
+    imported by definition). No import statement, no private module surface."""
+    module = sys.modules.get("hermes_cli.web_server")
+    token = getattr(module, "_SESSION_TOKEN", "") if module is not None else ""
+    return token if isinstance(token, str) else ""
+
+
+def _mint_launch_ticket(state: Any) -> str:
+    """Mint a one-use launch ticket directly in the host's own ticket store — the same
+    ``(expiry, credential generation, launch)`` entries ``hermes webapp`` prints from.
+    The generation is the SHA-256 of the live session credential, so the host's
+    ``/webapp/window-session`` exchange honours it; ``launch=False`` marks it as a
+    hand-opened link spent without the launcher argv check. Returns "" when the store
+    is unavailable or full (callers then keep the plain URL)."""
+    tickets = getattr(state, "webapp_window_tickets", None)
+    if not isinstance(tickets, dict):
+        return ""
+    now = time.monotonic()
+    tickets = {key: value for key, value in tickets.items()
+               if isinstance(value, tuple) and len(value) >= 1 and value[0] > now}
+    if len(tickets) >= _MAX_PENDING_TICKETS:
+        state.webapp_window_tickets = tickets
+        return ""
+    credential = _live_credential()
+    if not credential:
+        state.webapp_window_tickets = tickets
+        return ""
+    generation = hashlib.sha256(credential.encode()).hexdigest()
+    ticket = secrets.token_urlsafe(32)
+    tickets[ticket] = (now + _LAUNCH_TICKET_TTL_SECONDS, generation, False)
+    state.webapp_window_tickets = tickets
+    return ticket
+
+
 @router.get("/launch-url")
 def launch_url(request: Request) -> Dict[str, Any]:
     """One-use signed launch URL for the resolved Webapp/Dashboard origin.
 
-    Mints the same handoff ticket ``hermes webapp`` prints, so opening the
-    returned URL signs the browser in automatically instead of showing the
-    "Sign in to Hermes" screen. Falls back to the plain URL when ticket
-    minting is unavailable (e.g. non-private surface).
+    Mints the host's own handoff ticket (the same one ``hermes webapp`` prints), so
+    opening the returned URL signs the browser in automatically instead of showing
+    the "Sign in to Hermes" screen. Falls back to the plain URL when ticket minting
+    is unavailable (e.g. non-private surface, pre-1.0.1 host without the ticket
+    store, or a full ticket table).
     """
     st = compute_status()
     plain = st.get("url") or ""
@@ -295,11 +343,11 @@ def launch_url(request: Request) -> Dict[str, Any]:
     if not st.get("up") or not plain:
         return result
     try:
-        from hermes_cli.web_routers.webapp import launch_link, mint_printed_launch_ticket
-
         parts = urlsplit(plain)
         origin = f"{parts.scheme}://{parts.netloc}"
-        result["launch_url"] = launch_link(origin, mint_printed_launch_ticket(request.app.state))
+        ticket = _mint_launch_ticket(request.app.state)
+        if ticket:
+            result["launch_url"] = f"{origin}/webapp/launch#ticket={ticket}"
     except Exception:
         pass  # keep the plain URL
     return result

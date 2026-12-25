@@ -176,5 +176,56 @@ class TestWebappButton(unittest.TestCase):
             self.assertEqual(req.get_method(), "GET")
 
 
+    def test_mint_launch_ticket_uses_host_store_and_live_generation(self):
+        import hashlib
+        import types
+
+        api = _load_plugin_api()
+
+        fake_module = types.ModuleType("hermes_cli.web_server")
+        fake_module._SESSION_TOKEN = "test-credential-token"
+        saved = sys.modules.get("hermes_cli.web_server")
+        sys.modules["hermes_cli.web_server"] = fake_module
+        try:
+            class _State:
+                webapp_window_tickets = {}
+
+            state = _State()
+            ticket = api._mint_launch_ticket(state)
+            self.assertTrue(ticket)
+            entry = state.webapp_window_tickets[ticket]
+            self.assertGreater(entry[0], api.time.monotonic())
+            self.assertEqual(
+                entry[1],
+                hashlib.sha256(b"test-credential-token").hexdigest(),
+            )
+            self.assertFalse(entry[2])  # hand-opened link, no launcher argv check
+        finally:
+            if saved is None:
+                sys.modules.pop("hermes_cli.web_server", None)
+            else:
+                sys.modules["hermes_cli.web_server"] = saved
+
+    def test_mint_launch_ticket_falls_back_without_credential_or_store(self):
+        api = _load_plugin_api()
+        saved = sys.modules.get("hermes_cli.web_server")
+        sys.modules.pop("hermes_cli.web_server", None)
+        try:
+            class _State:
+                webapp_window_tickets = {}
+
+            state = _State()
+            self.assertEqual(api._mint_launch_ticket(state), "")
+            self.assertEqual(state.webapp_window_tickets, {})
+
+            class _NoStore:
+                pass
+
+            self.assertEqual(api._mint_launch_ticket(_NoStore()), "")
+        finally:
+            if saved is not None:
+                sys.modules["hermes_cli.web_server"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()
